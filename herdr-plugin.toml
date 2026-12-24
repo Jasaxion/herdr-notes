@@ -1,0 +1,35 @@
+id = "notes"
+name = "Notes"
+version = "0.1.0"
+min_herdr_version = "0.9.0"
+description = "Lightweight TUI scratchpad, todo & prompt manager for Herdr"
+platforms = ["linux", "macos"]
+
+[[actions]]
+id = "open"
+title = "Open notes"
+description = "Open the Notes popup."
+contexts = ["global", "workspace", "pane"]
+command = ["bash", "bin/launch.sh", "open"]
+
+[[actions]]
+id = "new"
+title = "New note"
+description = "Open Notes and start writing a new note."
+contexts = ["global", "workspace", "pane"]
+command = ["bash", "bin/launch.sh", "new"]
+
+[[actions]]
+id = "capture"
+title = "Save selection to Notes"
+description = "Save terminal selection or clipboard as a new note."
+contexts = ["pane"]
+command = ["bash", "bin/launch.sh", "capture"]
+
+[[panes]]
+id = "popup"
+title = "Herdr Notes"
+placement = "popup"
+width = "82%"
+height = "82%"
+command = ["bash", "bin/launch.sh", "ui"]
