@@ -248,6 +248,125 @@ class AppWorkflowTests(unittest.TestCase):
             self.assertEqual(resolve_external_editor(env_override), [str(bin_dir / "hx"), "--health"])
             self.assertEqual(external_editor_label(env_override), "Helix")
 
+    def test_browse_visual_line_and_paragraph_selection_paste_and_delete_undo(self) -> None:
+        body = (
+            "# 标题\n"
+            "\n"
+            "第一段第一行\n"
+            "第一段第二行\n"
+            "\n"
+            "第二段保留\n"
+        )
+        self.store.create_note(body=body)
+        app = self._make_app()
+        app.render(104, 30)
+
+        # Move into preview row 2 ("第一段第一行") and press v twice -> expands to full paragraph!
+        app.handle_event(KeyEvent("char", "l"))
+        app.handle_event(KeyEvent("char", "j"))
+        app.handle_event(KeyEvent("char", "j"))
+        app.handle_event(KeyEvent("char", "v"))
+        app.handle_event(KeyEvent("char", "v"))
+        self.assertEqual(app._visual_selected_text(), "第一段第一行\n第一段第二行")
+
+        # Delete selected paragraph -> verify deleted + undo restores it!
+        app.handle_event(KeyEvent("char", "d"))
+        self.assertNotIn("第一段第一行", app.current_note().body)
+        self.assertIn("第二段保留", app.current_note().body)
+        app.handle_event(KeyEvent("char", "u"))
+        self.assertIn("第一段第一行", app.current_note().body)
+
+        # Select paragraph again and paste ONLY the selected paragraph into Agent ('p')
+        app.render(104, 30)
+        app.handle_event(KeyEvent("char", "v"))
+        app.handle_event(KeyEvent("char", "v"))
+        app.handle_event(KeyEvent("char", "p"))
+        self.assertTrue(app.quit)
+        send_calls = [c for c in self.herdr_calls if c[1:3] == ["pane", "send-text"]]
+        self.assertEqual(len(send_calls), 1)
+        self.assertEqual(send_calls[0][4], "\x1b[200~第一段第一行\n第一段第二行\x1b[201~")
+
+    def test_edit_mouse_drag_select_cjk_alignment_copy_delete_and_footer_paste(self) -> None:
+        self.store.create_note(body="前缀 中文提示词 后缀\n第二行内容")
+        app = self._make_app()
+        app.render(100, 26)
+        app.handle_event(KeyEvent("char", "i"))
+        app.render(100, 26)
+
+        ex, ey, _ew, _eh = app._edit_viewport_rect
+        # Drag across "中文提示词" (columns 5..15 in "前缀 中文提示词 后缀": "前缀 "=5 cols, "中文提示词"=10 cols)
+        app.handle_event(MouseEvent(button=0, col=ex + 5, row=ey, pressed=True))
+        app.handle_event(MouseEvent(button=32, col=ex + 15, row=ey, pressed=True))
+        app.handle_event(MouseEvent(button=0, col=ex + 15, row=ey, pressed=False))
+        self.assertEqual(app.editor.selected_text(), "中文提示词")
+
+        # Render frame with selection highlight and verify strict CJK alignment (every line == 100 cols)
+        from herdr_notes.width import string_width
+
+        frame = app.render(100, 26)
+        stripped = _strip_ansi(frame.lines)
+        self.assertEqual(string_width(stripped[ey]), 100)
+        self.assertIn("Ctrl+P 填入", stripped[-1])
+
+        # Ctrl+C copies selection WITHOUT leaving Edit mode!
+        app.handle_event(KeyEvent("ctrl+c"))
+        self.assertEqual(app.mode, "edit")
+        self.assertTrue(any(b"\x1b]52;c;" in seq for seq in self.emitted_osc))
+
+        # Clicking footer "Ctrl+P 填入" chip preserves selection and pastes ONLY "中文提示词" to Agent!
+        paste_col = stripped[-1].index("Ctrl+P")
+        app.handle_event(MouseEvent(button=0, col=paste_col + 1, row=25, pressed=True))
+        app.handle_event(MouseEvent(button=0, col=paste_col + 1, row=25, pressed=False))
+        self.assertTrue(app.quit)
+        send_calls = [c for c in self.herdr_calls if c[1:3] == ["pane", "send-text"]]
+        self.assertEqual(send_calls[-1][4], "\x1b[200~中文提示词\x1b[201~")
+
+    def test_csi_u_super_shortcuts_and_key_release_ignore(self) -> None:
+        parser = InputParser()
+        # Cmd+C, Cmd+C with shifted+press, Cmd+C release (ignored), Cmd+A, Cmd+Shift+Z, modifyOtherKeys Cmd+C
+        parser.feed(b"\x1b[99;9u\x1b[99:67;9:1u\x1b[99;9:3u\x1b[97;9u\x1b[122;10u\x1b[27;9;99~")
+        evs = parser.drain()
+        self.assertEqual(
+            evs,
+            [
+                KeyEvent("super+c"),
+                KeyEvent("super+c"),
+                KeyEvent("super+a"),
+                KeyEvent("super+shift+z"),
+                KeyEvent("super+c"),
+            ],
+        )
+
+    def test_edit_auto_copy_on_mouse_select_and_cmd_c(self) -> None:
+        from herdr_notes.herdr_bridge import osc52_sequence
+
+        self.store.create_note(body="hello 世界 test")
+        app = self._make_app()
+        app.render(90, 22)
+        app.handle_event(KeyEvent("char", "i"))
+        app.render(90, 22)
+
+        ex, ey, _ew, _eh = app._edit_viewport_rect
+        # Drag across "世界" (cols 6..10 after "hello ") and release WITHOUT pressing any key
+        app.handle_event(MouseEvent(button=0, col=ex + 6, row=ey, pressed=True))
+        app.handle_event(MouseEvent(button=32, col=ex + 10, row=ey, pressed=True))
+        app.handle_event(MouseEvent(button=0, col=ex + 10, row=ey, pressed=False))
+        self.assertEqual(app.editor.selected_text(), "世界")
+        # OSC 52 was ALREADY emitted on mouse release (for macOS terminals that swallow Cmd+C!)
+        self.assertIn(osc52_sequence("世界"), self.emitted_osc)
+
+        # Explicit Cmd+C (super+c) also copies selection without leaving Edit mode
+        self.emitted_osc.clear()
+        app.handle_event(KeyEvent("super+c"))
+        self.assertEqual(app.mode, "edit")
+        self.assertIn(osc52_sequence("世界"), self.emitted_osc)
+
+        # Cmd+A (super+a) selects all and emits OSC 52
+        self.emitted_osc.clear()
+        app.handle_event(KeyEvent("super+a"))
+        self.assertEqual(app.editor.selected_text(), "hello 世界 test")
+        self.assertIn(osc52_sequence("hello 世界 test"), self.emitted_osc)
+
     def test_input_parser_utf8_mouse_and_paste(self) -> None:
         parser = InputParser()
         parser.feed(b"\x1b[200~\xe4\xbd\xa0\xe5\xa5\xbd\nworld\x1b[201~\x1b[<0;5;3M\x1b[A\x1b")

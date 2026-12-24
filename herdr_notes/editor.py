@@ -22,6 +22,7 @@ class TextEditor:
     def __init__(self, text: str = "") -> None:
         self.text: str = text.replace("\r\n", "\n").replace("\r", "\n")
         self.cursor: int = len(self.text)
+        self.anchor: int | None = None
         self.preferred_vcol: int | None = None
         self.scroll_top: int = 0
         self.dirty: bool = False
@@ -32,9 +33,10 @@ class TextEditor:
         self._last_op_ts: float = 0.0
 
     def load(self, text: str, cursor_end: bool = True) -> None:
-        """Replace buffer contents cleanly (resetting undo/dirty flags)."""
+        """Replace buffer contents cleanly (resetting undo/dirty/selection flags)."""
         self.text = text.replace("\r\n", "\n").replace("\r", "\n")
         self.cursor = len(self.text) if cursor_end else 0
+        self.anchor = None
         self.preferred_vcol = None
         self.scroll_top = 0
         self.dirty = False
@@ -43,6 +45,52 @@ class TextEditor:
         self._redo_stack.clear()
         self._last_op_kind = ""
         self._last_op_ts = 0.0
+
+    # --- Selection Helpers ---
+
+    def has_selection(self) -> bool:
+        return self.anchor is not None and self.anchor != self.cursor
+
+    def selection_range(self) -> tuple[int, int] | None:
+        if not self.has_selection():
+            return None
+        assert self.anchor is not None
+        return (min(self.anchor, self.cursor), max(self.anchor, self.cursor))
+
+    def selected_text(self) -> str:
+        rng = self.selection_range()
+        return self.text[rng[0] : rng[1]] if rng else ""
+
+    def clear_selection(self) -> None:
+        self.anchor = None
+
+    def toggle_mark(self) -> bool:
+        if self.anchor is None:
+            self.anchor = self.cursor
+            return True
+        self.anchor = None
+        return False
+
+    def select_all(self) -> bool:
+        if not self.text:
+            return False
+        self.anchor = 0
+        self.cursor = len(self.text)
+        self.preferred_vcol = None
+        return True
+
+    def delete_selection(self) -> bool:
+        rng = self.selection_range()
+        if rng is None:
+            self.anchor = None
+            return False
+        s0, s1 = rng
+        self._push_undo("delete_sel", force=True)
+        self.text = self.text[:s0] + self.text[s1:]
+        self.cursor = s0
+        self.anchor = None
+        self._touch()
+        return True
 
     def mark_saved(self) -> None:
         self.dirty = False
@@ -77,12 +125,22 @@ class TextEditor:
         return start, end
 
     def insert_char(self, ch: str) -> None:
-        """Insert one printable character (or multi-char IME commit)."""
+        """Insert one printable character (or multi-char IME commit), replacing selection if active."""
         if not ch:
             return
         if ch in ("\r", "\n"):
             self.newline_smart()
             return
+        rng = self.selection_range()
+        if rng is not None:
+            s0, s1 = rng
+            self._push_undo("replace_sel", force=True)
+            self.text = self.text[:s0] + ch + self.text[s1:]
+            self.cursor = s0 + len(ch)
+            self.anchor = None
+            self._touch()
+            return
+        self.anchor = None
         force = ch.isspace()
         self._push_undo("type", force=force)
         self.text = self.text[: self.cursor] + ch + self.text[self.cursor :]
@@ -95,13 +153,26 @@ class TextEditor:
             return
         normalized = pasted.replace("\r\n", "\n").replace("\r", "\n")
         self._push_undo("paste", force=True)
-        self.text = self.text[: self.cursor] + normalized + self.text[self.cursor :]
-        self.cursor += len(normalized)
+        rng = self.selection_range()
+        if rng is not None:
+            s0, s1 = rng
+            self.text = self.text[:s0] + normalized + self.text[s1:]
+            self.cursor = s0 + len(normalized)
+        else:
+            self.text = self.text[: self.cursor] + normalized + self.text[self.cursor :]
+            self.cursor += len(normalized)
+        self.anchor = None
         self._touch()
 
     def newline_smart(self) -> None:
         """Insert newline with smart Markdown Todo/bullet/numbered list continuation."""
         self._push_undo("newline", force=True)
+        rng = self.selection_range()
+        if rng is not None:
+            s0, s1 = rng
+            self.text = self.text[:s0] + self.text[s1:]
+            self.cursor = s0
+        self.anchor = None
         ls, le = self._line_bounds()
         before = self.text[ls : self.cursor]
         after = self.text[self.cursor : le]
@@ -154,6 +225,7 @@ class TextEditor:
 
     def indent(self) -> None:
         """Insert two-space indentation at line start (if in leading ws) or at cursor."""
+        self.anchor = None
         self._push_undo("indent", force=True)
         ls, _ = self._line_bounds()
         if self.text[ls : self.cursor].strip() == "":
@@ -166,6 +238,7 @@ class TextEditor:
 
     def unindent(self) -> None:
         """Remove up to 2 leading spaces (or 1 leading tab) from current logical line."""
+        self.anchor = None
         ls, _ = self._line_bounds()
         remove = 0
         if self.text[ls : ls + 2] == "  ":
@@ -180,6 +253,8 @@ class TextEditor:
         self._touch()
 
     def backspace(self) -> None:
+        if self.delete_selection():
+            return
         if self.cursor <= 0:
             return
         prev_ch = self.text[self.cursor - 1]
@@ -189,6 +264,8 @@ class TextEditor:
         self._touch()
 
     def delete_forward(self) -> None:
+        if self.delete_selection():
+            return
         if self.cursor >= len(self.text):
             return
         self._push_undo("delete", force=True)
@@ -197,6 +274,8 @@ class TextEditor:
 
     def delete_word_back(self) -> None:
         """Delete previous word (Ctrl+W / Alt+Backspace), handling ASCII and CJK cleanly."""
+        if self.delete_selection():
+            return
         if self.cursor <= 0:
             return
         self._push_undo("kill", force=True)
@@ -220,6 +299,7 @@ class TextEditor:
 
     def kill_to_line_start(self) -> None:
         """Delete from logical line start to cursor (Ctrl+U)."""
+        self.anchor = None
         ls, _ = self._line_bounds()
         if self.cursor <= ls:
             return
@@ -230,6 +310,7 @@ class TextEditor:
 
     def kill_to_line_end(self) -> None:
         """Delete from cursor to logical line end, or join next line if at EOL (Ctrl+K)."""
+        self.anchor = None
         if self.cursor >= len(self.text):
             return
         _, le = self._line_bounds()
@@ -246,6 +327,7 @@ class TextEditor:
         self._redo_stack.append((self.text, self.cursor))
         self.text, self.cursor = self._undo_stack.pop()
         self.cursor = max(0, min(self.cursor, len(self.text)))
+        self.anchor = None
         self._last_op_kind = "undo"
         self._touch()
         return True
@@ -256,44 +338,73 @@ class TextEditor:
         self._undo_stack.append((self.text, self.cursor))
         self.text, self.cursor = self._redo_stack.pop()
         self.cursor = max(0, min(self.cursor, len(self.text)))
+        self.anchor = None
         self._last_op_kind = "redo"
         self._touch()
         return True
 
     # --- Cursor Navigation ---
 
-    def move_left(self) -> None:
+    def _begin_move(self, extend: bool) -> None:
+        if extend:
+            if self.anchor is None:
+                self.anchor = self.cursor
+        else:
+            self.anchor = None
+
+    def move_left(self, extend: bool = False) -> None:
+        if not extend:
+            rng = self.selection_range()
+            if rng is not None:
+                self.cursor = rng[0]
+                self.anchor = None
+                self.preferred_vcol = None
+                return
+        self._begin_move(extend)
         if self.cursor > 0:
             self.cursor -= 1
         self.preferred_vcol = None
 
-    def move_right(self) -> None:
+    def move_right(self, extend: bool = False) -> None:
+        if not extend:
+            rng = self.selection_range()
+            if rng is not None:
+                self.cursor = rng[1]
+                self.anchor = None
+                self.preferred_vcol = None
+                return
+        self._begin_move(extend)
         if self.cursor < len(self.text):
             self.cursor += 1
         self.preferred_vcol = None
 
-    def move_line_start(self) -> None:
+    def move_line_start(self, extend: bool = False) -> None:
+        self._begin_move(extend)
         ls, _ = self._line_bounds()
         self.cursor = ls
         self.preferred_vcol = None
 
-    def move_line_end(self) -> None:
+    def move_line_end(self, extend: bool = False) -> None:
+        self._begin_move(extend)
         _, le = self._line_bounds()
         self.cursor = le
         self.preferred_vcol = None
 
-    def move_doc_start(self) -> None:
+    def move_doc_start(self, extend: bool = False) -> None:
+        self._begin_move(extend)
         self.cursor = 0
         self.preferred_vcol = None
 
-    def move_doc_end(self) -> None:
+    def move_doc_end(self, extend: bool = False) -> None:
+        self._begin_move(extend)
         self.cursor = len(self.text)
         self.preferred_vcol = None
 
     def layout(self, wrap_width: int) -> WrappedLayout:
         return wrap_lines_with_cursor(self.text, max(1, wrap_width), self.cursor)
 
-    def move_up(self, wrap_width: int) -> None:
+    def move_up(self, wrap_width: int, extend: bool = False) -> None:
+        self._begin_move(extend)
         lay = self.layout(wrap_width)
         target_col = self.preferred_vcol if self.preferred_vcol is not None else lay.cursor_col
         if lay.cursor_row > 0:
@@ -303,7 +414,8 @@ class TextEditor:
             self.cursor = 0
             self.preferred_vcol = 0
 
-    def move_down(self, wrap_width: int) -> None:
+    def move_down(self, wrap_width: int, extend: bool = False) -> None:
+        self._begin_move(extend)
         lay = self.layout(wrap_width)
         target_col = self.preferred_vcol if self.preferred_vcol is not None else lay.cursor_col
         if lay.cursor_row + 1 < len(lay.rows):
@@ -313,7 +425,8 @@ class TextEditor:
             self.cursor = len(self.text)
             self.preferred_vcol = target_col
 
-    def page_up(self, wrap_width: int, page_rows: int) -> None:
+    def page_up(self, wrap_width: int, page_rows: int, extend: bool = False) -> None:
+        self._begin_move(extend)
         lay = self.layout(wrap_width)
         target_col = self.preferred_vcol if self.preferred_vcol is not None else lay.cursor_col
         step = max(1, page_rows - 2)
@@ -321,7 +434,8 @@ class TextEditor:
         self.cursor = lay.cursor_index_at(new_row, target_col)
         self.preferred_vcol = target_col
 
-    def page_down(self, wrap_width: int, page_rows: int) -> None:
+    def page_down(self, wrap_width: int, page_rows: int, extend: bool = False) -> None:
+        self._begin_move(extend)
         lay = self.layout(wrap_width)
         target_col = self.preferred_vcol if self.preferred_vcol is not None else lay.cursor_col
         step = max(1, page_rows - 2)
@@ -329,7 +443,8 @@ class TextEditor:
         self.cursor = lay.cursor_index_at(new_row, target_col)
         self.preferred_vcol = target_col
 
-    def click_at(self, wrap_width: int, visual_row: int, visual_col: int) -> None:
+    def click_at(self, wrap_width: int, visual_row: int, visual_col: int, extend: bool = False) -> None:
+        self._begin_move(extend)
         lay = self.layout(wrap_width)
         self.cursor = lay.cursor_index_at(visual_row, visual_col)
         self.preferred_vcol = None

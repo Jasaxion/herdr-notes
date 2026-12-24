@@ -30,8 +30,8 @@ PASTE_END_BYTES = b"\x1b[201~"
 
 _SGR_MOUSE_RE = re.compile(rb"^\x1b\[<(\d+);(\d+);(\d+)([Mm])")
 _SGR_MOUSE_PREFIX_RE = re.compile(rb"^\x1b\[<[\d;]*$")
-_CSI_COMPLETE_RE = re.compile(rb"^\x1b\[([0-9;?]*)([A-Za-z~])")
-_CSI_PREFIX_RE = re.compile(rb"^\x1b\[[0-9;?]*$")
+_CSI_COMPLETE_RE = re.compile(rb"^\x1b\[([0-9;:?]*)([A-Za-z~])")
+_CSI_PREFIX_RE = re.compile(rb"^\x1b\[[0-9;:?]*$")
 
 _CSI_KEY_MAP: dict[tuple[bytes, bytes], str] = {
     (b"", b"A"): "up",
@@ -57,10 +57,12 @@ _CSI_KEY_MAP: dict[tuple[bytes, bytes], str] = {
     (b"1;3", b"B"): "down",
     (b"1;3", b"C"): "right",
     (b"1;3", b"D"): "left",
-    (b"1;2", b"A"): "up",
-    (b"1;2", b"B"): "down",
-    (b"1;2", b"C"): "right",
-    (b"1;2", b"D"): "left",
+    (b"1;2", b"A"): "shift+up",
+    (b"1;2", b"B"): "shift+down",
+    (b"1;2", b"C"): "shift+right",
+    (b"1;2", b"D"): "shift+left",
+    (b"1;2", b"H"): "shift+home",
+    (b"1;2", b"F"): "shift+end",
 }
 
 _SS3_KEY_MAP: dict[int, str] = {
@@ -71,6 +73,81 @@ _SS3_KEY_MAP: dict[int, str] = {
     ord("H"): "home",
     ord("F"): "end",
 }
+
+
+def _decode_modified_codepoint(
+    key_cp: int,
+    mod_val: int,
+    shifted_cp: int | None = None,
+    base_cp: int | None = None,
+) -> InputEvent | None:
+    bits = max(0, mod_val - 1)
+    shift = bool(bits & 1)
+    alt = bool(bits & 2)
+    ctrl = bool(bits & 4)
+    super_m = bool(bits & 8)
+
+    if key_cp == 27:
+        return KeyEvent("esc")
+    if key_cp == 13:
+        return KeyEvent("enter")
+    if key_cp == 9:
+        return KeyEvent("shift+tab" if shift else "tab")
+    if key_cp in (127, 8):
+        return KeyEvent("alt+backspace" if alt else "backspace")
+
+    shortcut_cp = base_cp if (base_cp is not None and 32 <= base_cp < 127) else key_cp
+    if super_m and 32 <= shortcut_cp < 127:
+        ch = chr(shortcut_cp).lower()
+        return KeyEvent(f"super+shift+{ch}" if shift else f"super+{ch}")
+    if ctrl and 32 <= shortcut_cp < 127:
+        ch = chr(shortcut_cp).lower()
+        if ch == " ":
+            return KeyEvent("ctrl+space")
+        if "a" <= ch <= "z":
+            return KeyEvent(f"ctrl+{ch}")
+    if alt and 32 <= shortcut_cp < 127:
+        return KeyEvent(f"alt+{chr(shortcut_cp).lower()}", text=chr(shortcut_cp))
+
+    out_cp = shifted_cp if (shift and shifted_cp is not None and shifted_cp >= 32) else key_cp
+    if 32 <= out_cp <= 0x10FFFF and not (0xD800 <= out_cp <= 0xDFFF):
+        return KeyEvent("char", text=chr(out_cp))
+    return None
+
+
+def _decode_csi_u(params: bytes) -> InputEvent | None:
+    """Decode Kitty Keyboard Protocol CSI-u (`ESC [ <cp>[:<shifted>[:<base>]][;<mod>[:<ev>]] u`)."""
+    if not params:
+        return None
+    fields = params.split(b";")
+    kparts = [p for p in fields[0].split(b":")]
+    if not kparts or not kparts[0].isdigit():
+        return None
+    key_cp = int(kparts[0])
+    shifted_cp = int(kparts[1]) if len(kparts) >= 2 and kparts[1].isdigit() else None
+    base_cp = int(kparts[2]) if len(kparts) >= 3 and kparts[2].isdigit() else None
+
+    mod_val = 1
+    ev_type = 1
+    if len(fields) >= 2 and fields[1]:
+        mparts = fields[1].split(b":")
+        if mparts[0].isdigit():
+            mod_val = int(mparts[0])
+        if len(mparts) >= 2 and mparts[1].isdigit():
+            ev_type = int(mparts[1])
+
+    # Ignore Kitty key-release events (:3)
+    if ev_type == 3:
+        return None
+    return _decode_modified_codepoint(key_cp, mod_val, shifted_cp=shifted_cp, base_cp=base_cp)
+
+
+def _decode_modify_other_keys(params: bytes) -> InputEvent | None:
+    """Decode xterm modifyOtherKeys (`ESC [ 27 ; <mod> ; <cp> ~`)."""
+    fields = params.split(b";")
+    if len(fields) == 3 and fields[0] == b"27" and fields[1].isdigit() and fields[2].isdigit():
+        return _decode_modified_codepoint(int(fields[2]), int(fields[1]))
+    return None
 
 
 def _utf8_char_len(lead: int) -> int:
@@ -185,6 +262,16 @@ class InputParser:
                         params = m_csi.group(1)
                         final = m_csi.group(2)
                         del self.buf[: m_csi.end()]
+                        if final == b"u":
+                            ev = _decode_csi_u(params)
+                            if ev is not None:
+                                events.append(ev)
+                            continue
+                        if final == b"~" and params.startswith(b"27;"):
+                            ev = _decode_modify_other_keys(params)
+                            if ev is not None:
+                                events.append(ev)
+                            continue
                         mapped = _CSI_KEY_MAP.get((params, final))
                         if mapped:
                             events.append(KeyEvent(mapped))
@@ -225,6 +312,10 @@ class InputParser:
                 continue
 
             # Standard control keys
+            if b0 == 0x00:
+                del self.buf[:1]
+                events.append(KeyEvent("ctrl+space"))
+                continue
             if b0 in (0x0D, 0x0A):
                 del self.buf[:1]
                 # Swallow LF immediately following CR

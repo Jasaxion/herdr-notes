@@ -65,6 +65,32 @@ class EditorTests(unittest.TestCase):
         ed.move_up(wrap_width=5)
         self.assertEqual(ed.cursor, 2)
 
+    def test_character_selection_replace_delete_and_undo(self) -> None:
+        ed = TextEditor("你好 world 测试")
+        ed.cursor = 3  # at 'w'
+        for _ in range(5):
+            ed.move_right(extend=True)
+        self.assertTrue(ed.has_selection())
+        self.assertEqual(ed.selected_text(), "world")
+
+        # Typing replaces selection atomically with 1-step undo
+        ed.insert_char("X")
+        self.assertEqual(ed.text, "你好 X 测试")
+        self.assertFalse(ed.has_selection())
+        self.assertTrue(ed.undo())
+        self.assertEqual(ed.text, "你好 world 测试")
+
+        # Mark + delete_selection removes range and undo restores it
+        ed.cursor = 0
+        self.assertTrue(ed.toggle_mark())
+        ed.move_right(extend=True)
+        ed.move_right(extend=True)
+        self.assertEqual(ed.selected_text(), "你好")
+        ed.backspace()
+        self.assertEqual(ed.text, " world 测试")
+        self.assertTrue(ed.undo())
+        self.assertEqual(ed.text, "你好 world 测试")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -14,6 +14,7 @@ from .herdr_bridge import (
     copy_to_clipboard,
     default_runner,
     inspect_target_agent,
+    osc52_sequence,
     paste_to_pane,
     send_to_agent,
 )
@@ -26,7 +27,7 @@ from .store import (
     git_sync,
     toggle_todo_line,
 )
-from .width import fit_width, string_width, truncate_to_width, wrap_lines_with_cursor
+from .width import WrappedRow, fit_width, sanitize_line, string_width, truncate_to_width, wrap_lines_with_cursor
 
 # Theme-adaptive ANSI SGR codes (inherits outer terminal default fg/bg — works on Flexoki Light & dark themes)
 RESET = "\x1b[0m"
@@ -183,6 +184,11 @@ class NotesApp:
         self._drag_start: tuple[int, int] = (0, 0)
         self._drag_last_row: int = 0
         self._drag_moved: bool = False
+        self._visual_anchor_line: int | None = None
+        self._browse_undo: tuple[str, str, int] | None = None
+        self._pending_send_text: str | None = None
+        self._edit_viewport_rect: tuple[int, int, int, int] = (0, 0, 0, 0)
+        self._edit_drag_selecting: bool = False
 
         self._refresh_list(keep_id=initial_note_id or None)
         if initial_mode == "new":
@@ -320,6 +326,7 @@ class NotesApp:
             return
         clamped = max(0, min(new_idx, len(self.notes_list) - 1))
         if clamped != self.selected_idx:
+            self._visual_anchor_line = None
             self.flush_dirty()
             self._cleanup_ephemeral_if_blank()
             if not self.notes_list:
@@ -328,6 +335,7 @@ class NotesApp:
             self._load_selected_into_editor()
 
     def _switch_view(self, view: Literal["all", "folder", "archived", "trash"], folder: str = "") -> None:
+        self._visual_anchor_line = None
         self.flush_dirty()
         self._cleanup_ephemeral_if_blank()
         self.mode = "browse"
@@ -340,6 +348,7 @@ class NotesApp:
         self._refresh_list(keep_id="")
 
     def _start_new_note(self) -> None:
+        self._visual_anchor_line = None
         self.flush_dirty()
         self._cleanup_ephemeral_if_blank()
         target_folder = ""
@@ -366,12 +375,15 @@ class NotesApp:
         if note.is_deleted:
             self._set_status("回收站中的笔记不可直接编辑，请先按 u 恢复", "warn")
             return
+        self._visual_anchor_line = None
         self.mode = "edit"
         self.browse_focus = "right"
         self.editor.load(note.body, cursor_end=True)
         self._clear_status()
 
     def _leave_edit(self) -> None:
+        self._edit_drag_selecting = False
+        self.editor.clear_selection()
         self.flush_dirty()
         was_blank = (
             self.ephemeral_note_id is not None
@@ -417,6 +429,26 @@ class NotesApp:
         else:
             self._set_status(f"✗ 复制失败: {channel}", "err")
 
+    def _emit_osc52_only(self, text: str) -> bool:
+        """Fast in-memory OSC 52 write (zero subprocesses) to keep remote client clipboard synced."""
+        if not text or self.tty_emit is None:
+            return False
+        return self.tty_emit(osc52_sequence(text))
+
+    def _sync_edit_selection_clipboard(self, full_copy: bool = False) -> None:
+        """Auto-copy Edit selection via OSC 52 so macOS Cmd+V works even if host terminal swallows Cmd+C."""
+        if not self.editor.has_selection():
+            return
+        sel = self.editor.selected_text()
+        if full_copy:
+            ok, _ = copy_to_clipboard(sel, tty_emit=self.tty_emit)
+            if ok:
+                self._set_status(f"✓ 已选中并复制 {len(sel)} 字（可直接 Cmd+V · Ctrl+P 填入 · Del 删除）", "ok")
+            else:
+                self._set_status(f"已选 {len(sel)} 字：Ctrl+P 填入 / Ctrl+C 复制 / Del 删除", "info")
+        else:
+            self._emit_osc52_only(sel)
+
     def _open_code_picker(self) -> None:
         note = self.current_note()
         if note is None:
@@ -445,10 +477,11 @@ class NotesApp:
         else:
             self._set_status(msg, "warn")
 
-    def _start_confirm_send(self) -> None:
+    def _start_confirm_send(self, text_override: str | None = None) -> None:
         note = self.current_note()
-        if note is None or not note.body.strip():
-            self._set_status("当前笔记为空，无可发送内容", "warn")
+        payload = text_override if text_override is not None else (note.body if note else "")
+        if not payload.strip():
+            self._set_status("当前内容为空，无可发送文本", "warn")
             return
         self.flush_dirty()
         check = inspect_target_agent(self.context.target_pane_id, runner=self.herdr_runner)
@@ -459,23 +492,113 @@ class NotesApp:
                 self._set_status(f"⚠ {check.message}", "warn")
             return
         target_label = check.agent_name or check.agent_kind or self.context.target_pane_id
+        scope = "所选文本" if text_override is not None else "全文"
+        self._pending_send_text = text_override
         self.prompt = _PromptState(
             kind="confirm_send",
-            label=f"确认直接发送给 Agent [{target_label}] 并回车执行？(Enter/y 确认, Esc 取消)",
-            target=note.id,
+            label=f"确认将{scope}发送给 Agent [{target_label}] 并回车执行？(Enter/y 确认, Esc 取消)",
+            target=note.id if note else "",
         )
 
     def _execute_send(self) -> None:
         note = self.current_note()
-        if note is None:
+        payload = self._pending_send_text if self._pending_send_text is not None else (note.body if note else "")
+        self._pending_send_text = None
+        if not payload.strip():
             return
-        ok, msg = send_to_agent(self.context.target_pane_id, note.body, runner=self.herdr_runner)
+        ok, msg = send_to_agent(self.context.target_pane_id, payload, runner=self.herdr_runner)
         if ok:
             self._set_status(msg, "ok")
             self.shutdown_flush()
             self.quit = True
         else:
             self._set_status(msg, "err")
+
+    # --- Browse Visual Line / Paragraph Selection ---
+
+    def _current_preview_logical_line(self) -> int:
+        if 0 <= self.preview_cursor_row < len(self._preview_row_to_logical):
+            return self._preview_row_to_logical[self.preview_cursor_row]
+        return 0
+
+    def _visual_line_range(self) -> tuple[int, int] | None:
+        if self._visual_anchor_line is None or self.current_note() is None:
+            return None
+        cur = self._current_preview_logical_line()
+        return (min(self._visual_anchor_line, cur), max(self._visual_anchor_line, cur))
+
+    def _visual_selected_text(self) -> str:
+        note = self.current_note()
+        rng = self._visual_line_range()
+        if note is None or rng is None:
+            return ""
+        lines = note.body.splitlines()
+        if not lines:
+            return ""
+        l0 = max(0, min(rng[0], len(lines) - 1))
+        l1 = max(0, min(rng[1], len(lines) - 1))
+        return "\n".join(lines[l0 : l1 + 1])
+
+    def _expand_visual_to_paragraph(self) -> None:
+        note = self.current_note()
+        if note is None:
+            return
+        lines = note.body.splitlines()
+        if not lines:
+            return
+        cur = max(0, min(self._current_preview_logical_line(), len(lines) - 1))
+
+        # Check if inside a fenced code block
+        in_fence = False
+        fence_start = -1
+        for i, ln in enumerate(lines):
+            if _FENCE_RE.match(ln):
+                if not in_fence:
+                    in_fence = True
+                    fence_start = i
+                else:
+                    if fence_start <= cur <= i:
+                        start_l, end_l = fence_start, i
+                        self._visual_anchor_line = start_l
+                        self._move_preview_to_logical_line(end_l, prefer_last=True)
+                        return
+                    in_fence = False
+
+        # Contiguous non-blank paragraph lines
+        start_l = cur
+        while start_l > 0 and lines[start_l - 1].strip():
+            start_l -= 1
+        end_l = cur
+        while end_l + 1 < len(lines) and lines[end_l + 1].strip():
+            end_l += 1
+        self._visual_anchor_line = start_l
+        self._move_preview_to_logical_line(end_l, prefer_last=True)
+
+    def _move_preview_to_logical_line(self, logical_line: int, prefer_last: bool = False) -> None:
+        matches = [i for i, ll in enumerate(self._preview_row_to_logical) if ll == logical_line]
+        if matches:
+            self.preview_cursor_row = matches[-1] if prefer_last else matches[0]
+
+    def _delete_visual_selection(self) -> None:
+        note = self.current_note()
+        rng = self._visual_line_range()
+        if note is None or rng is None or note.is_deleted:
+            return
+        lines = note.body.splitlines()
+        if not lines:
+            self._visual_anchor_line = None
+            return
+        l0 = max(0, min(rng[0], len(lines) - 1))
+        l1 = max(0, min(rng[1], len(lines) - 1))
+        removed = l1 - l0 + 1
+        self._browse_undo = (note.id, note.body, l0)
+        remaining = lines[:l0] + lines[l1 + 1 :]
+        note.body = ("\n".join(remaining) + "\n") if remaining else ""
+        self.store.save_note(note, touch_updated=True)
+        self.editor.load(note.body, cursor_end=True)
+        self._visual_anchor_line = None
+        self.preview_cursor_row = max(0, min(l0, max(0, len(remaining) - 1)))
+        self._set_status(f"✓ 已删除所选 {removed} 行（按 u 可撤销）", "ok")
 
     def _toggle_todo_at_logical_line(self, logical_line: int) -> bool:
         note = self.current_note()
@@ -599,14 +722,32 @@ class NotesApp:
             self.quit = True
             return
 
-        # Ctrl+C acts like safe cancel/back/quit
+        # Global macOS Cmd+C (forwarded via Kitty CSI-u) copies active selection or current note
+        if k == "super+c" and self.prompt.kind == "none" and self.modal.kind == "none":
+            if self.mode == "edit" and self.editor.has_selection():
+                self._copy_text(self.editor.selected_text(), "所选文本")
+            elif self.mode == "browse" and self._visual_anchor_line is not None:
+                sel = self._visual_selected_text()
+                self._visual_anchor_line = None
+                self._copy_text(sel, "所选段落")
+            elif self.current_note():
+                self._copy_text(self.current_note().body, "全文")
+            return
+
+        # Ctrl+C: copy selection in Edit mode if text is selected; otherwise safe cancel/back/quit
         if k == "ctrl+c":
+            if self.mode == "edit" and self.prompt.kind == "none" and self.modal.kind == "none" and self.editor.has_selection():
+                self._copy_text(self.editor.selected_text(), "所选文本")
+                return
             if self.prompt.kind != "none":
                 self._handle_prompt_key(KeyEvent("esc"))
             elif self.modal.kind != "none":
                 self.modal = _ModalState()
             elif self.mode == "edit":
                 self._leave_edit()
+            elif self._visual_anchor_line is not None:
+                self._visual_anchor_line = None
+                self._set_status("已取消选区", "info")
             else:
                 self.shutdown_flush()
                 self.quit = True
@@ -849,19 +990,42 @@ class NotesApp:
         vp = max(1, self._last_edit_vp_rows)
 
         if k == "esc":
+            if self.editor.has_selection() or self.editor.anchor is not None:
+                self.editor.clear_selection()
+                self._set_status("已取消选区", "info")
+                return
             self._leave_edit()
             return
-        if k == "ctrl+s":
+        if k == "ctrl+space":
+            active = self.editor.toggle_mark()
+            self._set_status("已标记选区起点（方向键扩选）" if active else "已取消选区", "info")
+            return
+        if k == "super+a":
+            if self.editor.select_all():
+                self._sync_edit_selection_clipboard(full_copy=True)
+            return
+        if k in ("ctrl+x", "super+x"):
+            if self.editor.has_selection():
+                sel = self.editor.selected_text()
+                self._copy_text(sel, "所选文本")
+                self.editor.delete_selection()
+                self._set_status(f"✓ 已剪切所选 ({len(sel)} 字符)", "ok")
+            return
+        if k in ("ctrl+p", "super+p"):
+            if self.editor.has_selection():
+                self._deliver_paste(self.editor.selected_text())
+            return
+        if k in ("ctrl+s", "super+s"):
             self.flush_dirty(announce=True)
             return
         if k == "ctrl+g":
             self._request_external_edit()
             return
-        if k == "ctrl+z":
+        if k in ("ctrl+z", "super+z"):
             if self.editor.undo():
                 self._set_status("已撤销", "info")
             return
-        if k == "ctrl+y":
+        if k in ("ctrl+y", "super+shift+z", "super+y"):
             if self.editor.redo():
                 self._set_status("已重做", "info")
             return
@@ -901,6 +1065,30 @@ class NotesApp:
         if k == "down":
             self.editor.move_down(w)
             return
+        if k == "shift+left":
+            self.editor.move_left(extend=True)
+            self._sync_edit_selection_clipboard(full_copy=False)
+            return
+        if k == "shift+right":
+            self.editor.move_right(extend=True)
+            self._sync_edit_selection_clipboard(full_copy=False)
+            return
+        if k == "shift+up":
+            self.editor.move_up(w, extend=True)
+            self._sync_edit_selection_clipboard(full_copy=False)
+            return
+        if k == "shift+down":
+            self.editor.move_down(w, extend=True)
+            self._sync_edit_selection_clipboard(full_copy=False)
+            return
+        if k == "shift+home":
+            self.editor.move_line_start(extend=True)
+            self._sync_edit_selection_clipboard(full_copy=False)
+            return
+        if k == "shift+end":
+            self.editor.move_line_end(extend=True)
+            self._sync_edit_selection_clipboard(full_copy=False)
+            return
         if k in ("home", "ctrl+a"):
             self.editor.move_line_start()
             return
@@ -920,8 +1108,12 @@ class NotesApp:
         k = ev.key
         ch = ev.text if k == "char" else ""
 
-        # Exit / Narrow back
+        # Exit / Cancel selection / Narrow back
         if k == "esc":
+            if self._visual_anchor_line is not None:
+                self._visual_anchor_line = None
+                self._set_status("已取消选区", "info")
+                return
             if self.search_query:
                 self.search_query = ""
                 self._refresh_list()
@@ -936,6 +1128,27 @@ class NotesApp:
         if ch == "q":
             self.shutdown_flush()
             self.quit = True
+            return
+
+        # Visual line / paragraph selection toggle (`v`)
+        if ch == "v":
+            note = self.current_note()
+            if note is None or note.is_deleted:
+                return
+            if self._visual_anchor_line is None:
+                self.browse_focus = "right"
+                self._visual_anchor_line = self._current_preview_logical_line()
+                self._emit_osc52_only(self._visual_selected_text())
+                self._set_status("可视选行：j/k 或点击扩选，再按 v 选整段，y 复制 / p 填入 / d 删除", "info")
+            else:
+                self._expand_visual_to_paragraph()
+                self._emit_osc52_only(self._visual_selected_text())
+                self._set_status("已扩选至当前段落（已同步剪贴板 · p 填入 / d 删除）", "info")
+            return
+
+        # Delete selected lines via Backspace/Delete while visual selection is active
+        if self._visual_anchor_line is not None and k in ("backspace", "delete"):
+            self._delete_visual_selection()
             return
 
         # Help
@@ -976,9 +1189,11 @@ class NotesApp:
         # Pane focus toggle
         if k == "tab":
             if self.current_note() is not None:
+                self._visual_anchor_line = None
                 self.browse_focus = "right" if self.browse_focus == "left" else "left"
             return
         if k == "left" or ch == "h":
+            self._visual_anchor_line = None
             self.browse_focus = "left"
             return
         if k == "right" or ch == "l":
@@ -991,9 +1206,13 @@ class NotesApp:
             max_row = max(0, len(self._preview_row_to_logical) - 1)
             if k in ("up", "ctrl+p") or ch == "k":
                 self.preview_cursor_row = max(0, self.preview_cursor_row - 1)
+                if self._visual_anchor_line is not None:
+                    self._emit_osc52_only(self._visual_selected_text())
                 return
             if k in ("down", "ctrl+n") or ch == "j":
                 self.preview_cursor_row = min(max_row, self.preview_cursor_row + 1)
+                if self._visual_anchor_line is not None:
+                    self._emit_osc52_only(self._visual_selected_text())
                 return
             if k == "pageup":
                 self.preview_cursor_row = max(0, self.preview_cursor_row - max(1, self._last_edit_vp_rows - 2))
@@ -1067,6 +1286,9 @@ class NotesApp:
                 self._set_status("✓ 已取消归档" if was_arch else "✓ 已移入归档", "ok")
             return
         if ch == "d":
+            if self._visual_anchor_line is not None:
+                self._delete_visual_selection()
+                return
             note = self.current_note()
             if note is None:
                 return
@@ -1087,6 +1309,17 @@ class NotesApp:
                 self.store.restore(note.id)
                 self._refresh_list(keep_id="")
                 self._set_status("✓ 已恢复笔记", "ok")
+                return
+            if ch == "u" and self._browse_undo is not None:
+                uid, old_body, restore_line = self._browse_undo
+                target = self.store.get(uid)
+                if target and not target.is_deleted:
+                    target.body = old_body
+                    self.store.save_note(target, touch_updated=True)
+                    self._browse_undo = None
+                    self._refresh_list(keep_id=uid)
+                    self.preview_cursor_row = max(0, restore_line)
+                    self._set_status("✓ 已撤销删除的段落", "ok")
             return
         if ch == "D" and self.view == "trash":
             cnt = self.store.trash_count()
@@ -1097,6 +1330,11 @@ class NotesApp:
                 )
             return
         if ch == "y":
+            if self._visual_anchor_line is not None:
+                sel = self._visual_selected_text()
+                self._visual_anchor_line = None
+                self._copy_text(sel, "所选段落")
+                return
             note = self.current_note()
             if note:
                 self._copy_text(note.body, "全文")
@@ -1105,11 +1343,21 @@ class NotesApp:
             self._open_code_picker()
             return
         if ch == "p":
+            if self._visual_anchor_line is not None:
+                sel = self._visual_selected_text()
+                self._visual_anchor_line = None
+                self._deliver_paste(sel)
+                return
             note = self.current_note()
             if note:
                 self._deliver_paste(note.body)
             return
         if ch == "P":
+            if self._visual_anchor_line is not None:
+                sel = self._visual_selected_text()
+                self._visual_anchor_line = None
+                self._start_confirm_send(sel)
+                return
             self._start_confirm_send()
             return
         if ch == "S":
@@ -1147,6 +1395,33 @@ class NotesApp:
                 delta = -1 if ev.button == 64 else 1
                 self._scroll_at(ev.col, delta * (2 if self.modal.kind == "none" and self.browse_focus == "right" and self.mode == "browse" else 1))
             return
+
+        # Edit-mode mouse drag-to-select inside editor viewport (leaves Browse drag-scroll untouched!)
+        if self.mode == "edit" and self.modal.kind == "none" and self.prompt.kind == "none":
+            ex, ey, ew, eh = self._edit_viewport_rect
+            if ev.button == 0 and ev.pressed and ew > 0 and eh > 0 and ex <= ev.col < ex + ew and ey <= ev.row < ey + eh:
+                self._edit_drag_selecting = True
+                self._drag_active = False
+                vrow = self.editor.scroll_top + (ev.row - ey)
+                self.editor.click_at(self._last_edit_wrap_w, vrow, ev.col - ex, extend=False)
+                return
+            if ev.button == 32 and self._edit_drag_selecting:
+                lay = self.editor.layout(self._last_edit_wrap_w)
+                max_scroll = max(0, len(lay.rows) - max(1, eh))
+                if ev.row < ey and self.editor.scroll_top > 0:
+                    self.editor.scroll_top -= 1
+                elif ev.row >= ey + eh and self.editor.scroll_top < max_scroll:
+                    self.editor.scroll_top += 1
+                rel_y = max(0, min(eh - 1, ev.row - ey))
+                vrow = self.editor.scroll_top + rel_y
+                vcol = max(0, ev.col - ex)
+                self.editor.click_at(self._last_edit_wrap_w, vrow, vcol, extend=True)
+                return
+            if ev.button == 0 and not ev.pressed and self._edit_drag_selecting:
+                self._edit_drag_selecting = False
+                if self.editor.has_selection():
+                    self._sync_edit_selection_clipboard(full_copy=True)
+                return
 
         # Left-button press starts tap/drag tracking
         if ev.button == 0 and ev.pressed:
@@ -1237,6 +1512,9 @@ class NotesApp:
             vrow = int(payload)
             self.browse_focus = "right"
             self.preview_cursor_row = vrow
+            if self._visual_anchor_line is not None:
+                self._emit_osc52_only(self._visual_selected_text())
+                return
             if 0 <= vrow < len(self._preview_row_to_logical):
                 ll = self._preview_row_to_logical[vrow]
                 if self._toggle_todo_at_logical_line(ll):
@@ -1284,9 +1562,45 @@ class NotesApp:
                 if self.editor.undo():
                     self._set_status("已撤销", "info")
             elif payload == "back_list":
+                self._visual_anchor_line = None
                 self.browse_focus = "left"
             elif payload == "restore":
                 self._handle_browse_key(KeyEvent("char", "u"))
+            elif payload == "sel_paste":
+                if self.editor.has_selection():
+                    self._deliver_paste(self.editor.selected_text())
+            elif payload == "sel_copy":
+                if self.editor.has_selection():
+                    self._copy_text(self.editor.selected_text(), "所选文本")
+            elif payload == "sel_cut":
+                if self.editor.has_selection():
+                    sel = self.editor.selected_text()
+                    self._copy_text(sel, "所选文本")
+                    self.editor.delete_selection()
+                    self._set_status(f"✓ 已剪切所选 ({len(sel)} 字符)", "ok")
+            elif payload == "sel_del":
+                if self.editor.delete_selection():
+                    self._set_status("✓ 已删除所选文本（Ctrl+Z 撤销）", "ok")
+            elif payload == "sel_clear":
+                self.editor.clear_selection()
+                self._set_status("已取消选区", "info")
+            elif payload == "vis_paste":
+                if self._visual_anchor_line is not None:
+                    sel = self._visual_selected_text()
+                    self._visual_anchor_line = None
+                    self._deliver_paste(sel)
+            elif payload == "vis_copy":
+                if self._visual_anchor_line is not None:
+                    sel = self._visual_selected_text()
+                    self._visual_anchor_line = None
+                    self._copy_text(sel, "所选段落")
+            elif payload == "vis_del":
+                self._delete_visual_selection()
+            elif payload == "vis_para":
+                self._expand_visual_to_paragraph()
+            elif payload == "vis_clear":
+                self._visual_anchor_line = None
+                self._set_status("已取消选区", "info")
 
     # --- Rendering ---
 
@@ -1603,8 +1917,10 @@ class NotesApp:
             # Reserve 1 column on right margin so hardware cursor at EOL stays cleanly inside pane
             wrap_w = max(8, width - 1)
             self._last_edit_wrap_w = wrap_w
+            self._edit_viewport_rect = (x_offset, y_offset + 2, width, vp_rows)
             lay = self.editor.layout(wrap_w)
             self.editor.ensure_cursor_visible(lay, vp_rows)
+            sel_rng = self.editor.selection_range()
 
             body_lines: list[str] = []
             for row_i in range(vp_rows):
@@ -1612,8 +1928,7 @@ class NotesApp:
                 screen_y = y_offset + 2 + row_i
                 self._click_regions.append(_ClickRegion(screen_y, x_offset, x_offset + width, "edit_line", str(vrow_idx)))
                 if vrow_idx < len(lay.rows):
-                    row_text = fit_width(lay.rows[vrow_idx].text, width, ellipsis="")
-                    body_lines.append(row_text)
+                    body_lines.append(self._render_edit_row(lay.rows[vrow_idx], width, sel_rng))
                 else:
                     body_lines.append(" " * width)
 
@@ -1621,6 +1936,8 @@ class NotesApp:
             cur_x = x_offset + min(lay.cursor_col, width - 1)
             # Terminal cursor coordinates are 1-based
             return [meta_line, sep_line, *body_lines], (cur_y + 1, cur_x + 1)
+
+        self._edit_viewport_rect = (0, 0, 0, 0)
 
         # Browse preview mode (with lightweight Markdown coloring + interactive Todo lines)
         wrap_w = max(8, width - 2)  # 2-col left gutter for preview cursor / marker
@@ -1647,6 +1964,7 @@ class NotesApp:
             else:
                 in_code_line.append(in_fence)
 
+        vis_rng = self._visual_line_range()
         body_lines = []
         for row_i in range(vp_rows):
             vrow_idx = self.preview_scroll + row_i
@@ -1656,19 +1974,57 @@ class NotesApp:
                 ll_idx = wrow.logical_line
                 orig_line = logical_lines[ll_idx] if ll_idx < len(logical_lines) else ""
                 is_cur = self.browse_focus == "right" and vrow_idx == self.preview_cursor_row
+                is_vis = vis_rng is not None and vis_rng[0] <= ll_idx <= vis_rng[1]
                 self._click_regions.append(
                     _ClickRegion(screen_y, x_offset, x_offset + width, "preview_line", str(vrow_idx))
                 )
-                gutter = f"{FG_BLUE}{BOLD}▸ {RESET}" if is_cur else "  "
-                styled = self._style_preview_line(wrow.text, orig_line, ll_idx < len(in_code_line) and in_code_line[ll_idx], wrap_w)
-                if is_cur:
+                if is_vis:
+                    gutter = f"{FG_YELLOW}{BOLD}▌ {RESET}"
+                    body_lines.append(f"{gutter}{REVERSE}{fit_width(wrow.text, wrap_w, ellipsis='')}{RESET}")
+                elif is_cur:
+                    gutter = f"{FG_BLUE}{BOLD}▸ {RESET}"
                     body_lines.append(f"{gutter}{REVERSE}{fit_width(wrow.text, wrap_w, ellipsis='')}{RESET}")
                 else:
-                    body_lines.append(f"{gutter}{styled}")
+                    styled = self._style_preview_line(wrow.text, orig_line, ll_idx < len(in_code_line) and in_code_line[ll_idx], wrap_w)
+                    body_lines.append(f"  {styled}")
             else:
                 body_lines.append(" " * width)
 
         return [meta_line, sep_line, *body_lines], None
+
+    def _render_edit_row(self, row: WrappedRow, width: int, sel: tuple[int, int] | None) -> str:
+        """Render one wrapped edit row with exact `width` display columns and optional selection highlight."""
+        if sel is None:
+            return fit_width(row.text, width, ellipsis="")
+        s0, s1 = sel
+        if s1 <= row.start_idx or s0 > row.end_idx:
+            return fit_width(row.text, width, ellipsis="")
+        if s0 == row.end_idx and s1 > row.end_idx:
+            base = sanitize_line(row.text)
+            bw = string_width(base)
+            if bw < width:
+                return f"{base}{REVERSE} {RESET}{' ' * (width - bw - 1)}"
+            return fit_width(row.text, width, ellipsis="")
+
+        ov_start = max(s0, row.start_idx)
+        ov_end = min(s1, row.end_idx)
+        pre = sanitize_line(self.editor.text[row.start_idx : ov_start])
+        mid = sanitize_line(self.editor.text[ov_start : ov_end])
+        post = sanitize_line(self.editor.text[ov_end : row.end_idx])
+        used = string_width(pre) + string_width(mid) + string_width(post)
+        nl_mark = ""
+        if (
+            s1 > row.end_idx
+            and row.end_idx < len(self.editor.text)
+            and self.editor.text[row.end_idx] == "\n"
+            and used < width
+        ):
+            nl_mark = " "
+            used += 1
+        pad = max(0, width - used)
+        if not mid and not nl_mark:
+            return fit_width(row.text, width, ellipsis="")
+        return f"{pre}{REVERSE}{mid}{nl_mark}{RESET}{post}{' ' * pad}"
 
     def _style_preview_line(self, visual_text: str, orig_line: str, is_code: bool, width: int) -> str:
         padded = fit_width(visual_text, width, ellipsis="")
@@ -1726,7 +2082,23 @@ class NotesApp:
         ed = self.editor_label
         narrow = cols < NARROW_THRESHOLD
 
-        if self.mode == "edit":
+        if self.mode == "edit" and self.editor.has_selection():
+            chips = [
+                ("sel_paste", "Ctrl+P 填入"),
+                ("sel_copy", "Ctrl+C 复制"),
+                ("sel_cut", "Ctrl+X 剪切"),
+                ("sel_del", "Del 删除"),
+                ("sel_clear", "Esc 取消"),
+            ]
+        elif self.mode == "browse" and self._visual_anchor_line is not None:
+            chips = [
+                ("vis_paste", "p 填入所选"),
+                ("vis_copy", "y 复制所选"),
+                ("vis_del", "d 删除所选"),
+                ("vis_para", "v 选整段"),
+                ("vis_clear", "Esc 取消"),
+            ]
+        elif self.mode == "edit":
             if narrow:
                 chips = [
                     ("done_edit", "Esc 完成"),
